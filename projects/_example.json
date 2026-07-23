@@ -1,0 +1,7 @@
+{
+  "backend": "linear",
+  "source_path": "/absolute/path/to/the/source/repo",
+  "linear_project": "Exact Linear project name (must exist in your configured team)",
+  "default_model": null,
+  "notes": "Free text the agent reads at run start: build/test commands, push policy, conventions. null is fine."
+}

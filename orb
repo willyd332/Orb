@@ -1,0 +1,767 @@
+#!/usr/bin/env bash
+#
+# orb — launch and steer long-running autonomous Claude Code or Codex sessions.
+#
+#   orb init                      first-time setup (deps, Linear API key, team)
+#   orb start <project> --hours N [--directive "..."] [--model m] [--yolo|--auto|--safe] [--fresh]
+#   orb pause <project> [--force]
+#   orb resume <project> [--note "..."] [--hours N]
+#   orb stop <project>            graceful stop (checkpoint + exit)
+#   orb kill <project>            immediate termination
+#   orb status [project]
+#   orb watch <project>           live session output
+#   orb new <name>                register a project
+#   orb doctor                    check dependencies and credentials
+#   orb clean                     delete finished run dirs older than 14 days
+#   orb help [command]            detailed help
+#
+set -uo pipefail
+
+# resolve symlinks (install.sh links this script onto PATH) so config/projects/runs
+# live in the real clone, not next to the symlink
+ORB_SELF="${BASH_SOURCE[0]}"
+while [[ -L "$ORB_SELF" ]]; do
+  ORB_DIR="$(cd "$(dirname "$ORB_SELF")" && pwd)"
+  ORB_SELF="$(readlink "$ORB_SELF")"
+  [[ "$ORB_SELF" != /* ]] && ORB_SELF="$ORB_DIR/$ORB_SELF"
+done
+ORB_ROOT="$(cd "$(dirname "$ORB_SELF")" && pwd)"
+source "$ORB_ROOT/lib.sh"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+orb — launch and steer long-running autonomous Claude Code or Codex sessions.
+
+  orb init                      first-time setup (deps, Linear API key, team)
+  orb start <project> --hours N [--directive "..."] [--model m] [--yolo|--auto|--safe] [--fresh]
+  orb pause <project> [--force]
+  orb resume <project> [--note "..."] [--hours N]
+  orb stop <project>            graceful stop (checkpoint + exit)
+  orb kill <project>            immediate termination
+  orb status [project]
+  orb watch <project>           live session output
+  orb new <name>                register a project
+  orb doctor                    check dependencies and credentials
+  orb clean                     delete finished run dirs older than 14 days
+  orb help [command]            detailed help
+EOF
+  exit "${1:-0}"
+}
+
+# ---------- helpers ----------
+
+run_dir_for() { # run_dir_for <project> → path of current run dir, or empty
+  local cur="$ORB_ROOT/runs/$1/current"
+  [[ -f "$cur" ]] || return 0
+  local rid; rid=$(cat "$cur")
+  [[ -d "$ORB_ROOT/runs/$1/$rid" ]] && echo "$ORB_ROOT/runs/$1/$rid"
+}
+
+require_project() { # require_project <name> → sets PROJECT_FILE
+  PROJECT_FILE="$ORB_ROOT/projects/$1.json"
+  [[ -f "$PROJECT_FILE" ]] || die "unknown project '$1' — create it with: orb new $1"
+}
+
+effort_paragraph() { # effort_paragraph <hours>
+  python3 - "$1" <<'PY'
+import sys
+h = float(sys.argv[1])
+if h < 2:
+    print("Short run (<2h): ship the minimal viable version. Happy path only, no test suite, no polish loops. Bias hard toward done.")
+elif h < 8:
+    print("Medium run (2-8h): working implementations with basic tests on core logic and one review pass (orb-reviewer) over significant changes.")
+elif h < 20:
+    print("Long run (8-20h): full test coverage on new code, mandatory review passes, then iterate on review findings. Handle edge cases.")
+else:
+    print("Extended run (20h+): everything from the 8-20h band, plus adversarial review, deliberate edge-case hunting, documentation, and repeated polish iterations until the deadline. Rewrite weak code you encounter.")
+PY
+}
+
+render_prompt() { # render_prompt <template> <out> then key=value pairs
+  python3 - "$@" <<'PY'
+import sys
+template, out = sys.argv[1], sys.argv[2]
+subs = dict(kv.split('=', 1) for kv in sys.argv[3:])
+text = open(template).read()
+for k, v in subs.items():
+    text = text.replace('{{' + k + '}}', v)
+open(out, 'w').write(text)
+PY
+}
+
+deadline_from_hours() { # deadline_from_hours <hours> [start_iso]
+  python3 - "$1" "${2:-}" <<'PY'
+import sys
+from datetime import datetime, timezone, timedelta
+h = float(sys.argv[1])
+start = datetime.now(timezone.utc)
+print((start + timedelta(hours=h)).strftime('%Y-%m-%dT%H:%M:%SZ'))
+PY
+}
+
+live_runs() { # print "<project> <run_dir>" for every registered current run
+  local cur
+  for cur in "$ORB_ROOT"/runs/*/current; do
+    [[ -f "$cur" ]] || continue
+    local proj rid
+    proj=$(basename "$(dirname "$cur")")
+    rid=$(cat "$cur")
+    [[ -d "$ORB_ROOT/runs/$proj/$rid" ]] && echo "$proj $ORB_ROOT/runs/$proj/$rid"
+  done
+}
+
+config_set() { # config_set <key> <string-value> — no updated_at pollution
+  CFG="$CONFIG" K="$1" V="$2" python3 - <<'PY'
+import json, os
+path = os.environ["CFG"]
+try:
+    d = json.load(open(path))
+except Exception:
+    d = {}
+d[os.environ["K"]] = os.environ["V"]
+tmp = path + ".tmp"
+with open(tmp, "w") as fh:
+    json.dump(d, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp, path)
+PY
+}
+
+write_env_key() { # write_env_key <key> <value> — create/update .env, keep it private
+  ENV_FILE="$ORB_ROOT/.env" K="$1" V="$2" python3 - <<'PY'
+import os
+path, key, val = os.environ["ENV_FILE"], os.environ["K"], os.environ["V"]
+lines = open(path).read().splitlines() if os.path.exists(path) else []
+out, done = [], False
+for line in lines:
+    if line.startswith(key + "="):
+        out.append(f"{key}={val}")
+        done = True
+    else:
+        out.append(line)
+if not done:
+    out.append(f"{key}={val}")
+with open(path, "w") as fh:
+    fh.write("\n".join(out) + "\n")
+os.chmod(path, 0o600)
+PY
+}
+
+# ---------- start ----------
+
+cmd_start() {
+  local project="" hours="" directive="" model="" perm="" fresh=false
+  project="${1:-}"; shift || true
+  [[ -n "$project" && "$project" != --* ]] || die "usage: orb start <project> --hours N [--directive \"...\"]"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --hours)     hours="$2"; shift 2 ;;
+      --directive) directive="$2"; shift 2 ;;
+      --model)     model="$2"; shift 2 ;;
+      --yolo)      perm="yolo"; shift ;;
+      --auto)      perm="auto"; shift ;;
+      --safe)      perm="safe"; shift ;;
+      --fresh)     fresh=true; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+  [[ -n "$hours" ]] || die "--hours N is required"
+  python3 -c "assert float('$hours') > 0" 2>/dev/null || die "--hours must be a positive number"
+
+  require_project "$project"
+  local src; src=$(jget "$PROJECT_FILE" source_path)
+  [[ -d "$src" ]] || die "source_path does not exist: $src"
+  local backend; backend=$(jget "$PROJECT_FILE" backend "$(jget "$CONFIG" default_backend linear)")
+  [[ "$backend" == "linear" ]] || die "backend '$backend' is not supported yet (V1 supports: linear)"
+  local linear_project; linear_project=$(jget "$PROJECT_FILE" linear_project)
+  [[ -n "$linear_project" ]] || die "projects/$project.json has no linear_project"
+  local team; team=$(jget "$CONFIG" linear_team_key)
+  [[ -n "$team" ]] || die "linear_team_key is not set in config.json — run: orb init"
+  model="${model:-$(jget "$PROJECT_FILE" default_model "$(jget "$CONFIG" default_model opus)")}"
+  perm="${perm:-$(jget "$CONFIG" default_permission_mode auto)}"
+  local model_requested="$model" provider
+  IFS=$'\t' read -r provider model <<< "$(resolve_model "$model_requested")"
+  case "$provider" in
+    claude) ;;
+    codex)
+      [[ "$perm" != "safe" ]] || die "Codex does not support Orb's command-level --safe allowlist; use Claude or choose --auto/--yolo"
+      command -v codex >/dev/null 2>&1 || die "Codex CLI not found — install it before selecting a GPT model"
+      codex login status >/dev/null 2>&1 || die "Codex CLI is not authenticated — run: codex login"
+      ;;
+    *) die "model alias '$model_requested' resolved to unknown provider '$provider'" ;;
+  esac
+
+  # lock: existing run for this project
+  local existing; existing=$(run_dir_for "$project")
+  if [[ -n "$existing" ]]; then
+    local st cp sp
+    st=$(jget "$existing/run.json" status)
+    cp=$(run_pid "$existing")
+    sp=$(jget "$existing/run.json" sidecar_pid)
+    if pid_alive "$cp" || pid_alive "$sp"; then
+      die "a run is already live for $project ($(basename "$existing"), status=$st). Use orb status / orb stop."
+    fi
+    if [[ "$st" =~ ^(running|pausing|paused|waiting|stopping|crashed)$ && "$fresh" != true ]]; then
+      die "stale run $(basename "$existing") (status=$st, processes dead). 'orb resume $project' continues it; 'orb start --fresh' abandons it."
+    fi
+  fi
+
+  # lock: same source repo used by another live run
+  local line proj2 rd2
+  while read -r proj2 rd2; do
+    [[ "$proj2" == "$project" ]] && continue
+    local src2; src2=$(jget "$rd2/run.json" source_path)
+    if [[ "$src2" == "$src" ]]; then
+      pid_alive "$(run_pid "$rd2")" && die "project $proj2 has a live run in the same source repo ($src)"
+    fi
+  done < <(live_runs)
+
+  load_env
+  [[ -n "${LINEAR_API_KEY:-}" ]] || die "LINEAR_API_KEY not found in .env — run: orb init"
+
+  local run_id run_dir sid deadline delegation_guidance
+  run_id="$project-$(date +%Y%m%d-%H%M%S)"
+  run_dir="$ORB_ROOT/runs/$project/$run_id"
+  mkdir -p "$run_dir"
+  xattr -w com.dropbox.ignored 1 "$ORB_ROOT/runs" 2>/dev/null || true
+  if [[ "$provider" == "claude" ]]; then
+    sid=$(uuidgen | tr 'A-Z' 'a-z')
+    delegation_guidance="Delegate to subagents (cracked-dev, quick-dev, researcher, orb-reviewer) at your own judgment."
+  else
+    sid=""
+    delegation_guidance="Delegate to Codex subagents at your own judgment when the work can be split cleanly."
+  fi
+  deadline=$(deadline_from_hours "$hours")
+
+  atomic_write "$run_dir/control" "run"
+  : > "$run_dir/directives.md"
+
+  render_prompt "$ORB_ROOT/backends/$backend.prompt.md" "$run_dir/backend.md" \
+    "LINEAR_PROJECT=$linear_project" \
+    "LINEAR_TEAM=$team" \
+    "ORB_ROOT=$ORB_ROOT" \
+    "RUN_DIR=$run_dir"
+
+  render_prompt "$ORB_ROOT/templates/run-prompt.md" "$run_dir/prompt.md" \
+    "BACKEND_INSTRUCTIONS=$(cat "$run_dir/backend.md")" \
+    "PROJECT=$project" \
+    "SOURCE_PATH=$src" \
+    "TICKET_PROJECT=$linear_project" \
+    "HOURS=$hours" \
+    "DEADLINE_ISO=$deadline" \
+    "EFFORT_PARAGRAPH=$(effort_paragraph "$hours")" \
+    "DIRECTIVE=${directive:-none — work the existing ticket queue}" \
+    "NOTES=$(jget "$PROJECT_FILE" notes none)" \
+    "DELEGATION_GUIDANCE=$delegation_guidance" \
+    "RUN_DIR=$run_dir"
+
+  ORB_RUN_ID="$run_id" ORB_PROJECT="$project" ORB_SID="$sid" ORB_SRC="$src" \
+  ORB_PROVIDER="$provider" ORB_MODEL_REQUESTED="$model_requested" \
+  ORB_MODEL="$model" ORB_PERM="$perm" ORB_HOURS="$hours" ORB_DEADLINE="$deadline" \
+  ORB_DIRECTIVE="$directive" ORB_NOW="$(now_iso)" \
+  python3 - "$run_dir/run.json" <<'PY'
+import json, os, sys
+e = os.environ
+json.dump({
+  "run_id": e["ORB_RUN_ID"], "project": e["ORB_PROJECT"],
+  "session_id": e["ORB_SID"] or None,
+  "source_path": e["ORB_SRC"], "provider": e["ORB_PROVIDER"],
+  "model_requested": e["ORB_MODEL_REQUESTED"], "model": e["ORB_MODEL"],
+  "permission_mode": e["ORB_PERM"],
+  "hours_total": float(e["ORB_HOURS"]), "hours_remaining": None,
+  "started_at": e["ORB_NOW"], "deadline": e["ORB_DEADLINE"],
+  "directive": e["ORB_DIRECTIVE"], "directive_extra": "",
+  "status": "running", "agent_pid": None, "claude_pid": None, "sidecar_pid": None,
+  "resume_count": 0, "pause_requested_at": None,
+  "rate_limit_type": None, "rate_limit_resets_at": None,
+  "rate_limit_auto_resume_at": None, "rate_limit_auto_resume_attempted": False,
+  "rate_limit_manual_resume_required": False,
+  "updated_at": e["ORB_NOW"],
+}, open(sys.argv[1], "w"), indent=2)
+PY
+
+  orb_boot "summoning orb for $project"
+  start_agent "$run_dir" || die "failed to launch $provider"
+  start_sidecar "$run_dir"
+  echo "$run_id" > "$ORB_ROOT/runs/$project/current"
+  orb_spin "registering run on dashboard" push_dashboard "$run_dir" active
+
+  orb_say "Started $run_id"
+  sid=$(jget "$run_dir/run.json" session_id)
+  printf '  %ssession:%s  %s\n' "$ORB_DIM" "$ORB_OFF" "$sid"
+  printf '  %sdeadline:%s %s (%sh, provider %s, model %s, mode %s)\n' "$ORB_DIM" "$ORB_OFF" "$deadline" "$hours" "$provider" "$model" "$perm"
+  printf '  %swatch:%s    orb watch %s\n' "$ORB_DIM" "$ORB_OFF" "$project"
+}
+
+# ---------- pause ----------
+
+cmd_pause() {
+  local project="${1:-}"; shift || true
+  local force=false
+  [[ "${1:-}" == "--force" ]] && force=true
+  [[ -n "$project" ]] || die "usage: orb pause <project> [--force]"
+  local run_dir; run_dir=$(run_dir_for "$project")
+  [[ -n "$run_dir" ]] || die "no run found for $project"
+  local st; st=$(jget "$run_dir/run.json" status)
+  case "$st" in
+    paused)  echo "already paused"; exit 0 ;;
+    waiting) echo "already idle (waiting on owner/external work) — orb resume or orb stop"; exit 0 ;;
+    pausing)
+      # --force must escalate a graceful pause that hasn't landed yet
+      $force || { echo "pause already requested (add --force to kill the session now)"; exit 0; } ;;
+    running) ;;
+    *) die "cannot pause a run in status '$st'" ;;
+  esac
+  load_env
+  atomic_write "$run_dir/control" "pause"
+  [[ "$st" == "running" ]] && jset "$run_dir/run.json" pause_requested_at "$(now_iso)"
+  if $force; then
+    # status → paused BEFORE the kill: the sidecar's liveness branch keys on
+    # running/pausing/stopping, so it must never observe a dead pid on this run
+    freeze_remaining "$run_dir"
+    jset "$run_dir/run.json" status paused
+    local cp; cp=$(run_pid "$run_dir")
+    if pid_alive "$cp"; then
+      kill "$cp" 2>/dev/null; sleep 2
+      pid_alive "$cp" && kill -9 "$cp" 2>/dev/null
+    fi
+    rm -f "$run_dir/exit"
+    push_dashboard "$run_dir" idle
+    orb_say "force-paused ($(jget "$run_dir/run.json" hours_remaining)h remaining)"
+  else
+    jset "$run_dir/run.json" status pausing
+    orb_say "pause requested — the agent exits at its next boundary check (≤20 min; sidecar escalates after 15)"
+  fi
+}
+
+# ---------- resume ----------
+
+cmd_resume() {
+  local project="${1:-}"; shift || true
+  local note="" hours=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --note)  note="$2"; shift 2 ;;
+      --hours) hours="$2"; shift 2 ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+  [[ -n "$project" ]] || die "usage: orb resume <project> [--note \"...\"] [--hours N]"
+  local run_dir; run_dir=$(run_dir_for "$project")
+  [[ -n "$run_dir" ]] || die "no run found for $project"
+  load_env
+
+  local st cp sp
+  st=$(jget "$run_dir/run.json" status)
+  cp=$(run_pid "$run_dir")
+  sp=$(jget "$run_dir/run.json" sidecar_pid)
+
+  # repair path: session alive but sidecar dead
+  if [[ "$st" == "running" ]] && pid_alive "$cp"; then
+    if pid_alive "$sp"; then
+      orb_say "run is healthy — nothing to resume"; exit 0
+    fi
+    start_sidecar "$run_dir"
+    orb_say "sidecar was dead — restarted it (session untouched)"
+    exit 0
+  fi
+
+  [[ "$st" =~ ^(stopped|completed)$ ]] && die "run is finished — use orb start"
+
+  local deadline remaining
+  case "$st" in
+    paused|waiting)
+      remaining="${hours:-$(jget "$run_dir/run.json" hours_remaining)}"
+      [[ -n "$remaining" && "$remaining" != "None" ]] || die "no hours_remaining recorded; pass --hours N"
+      deadline=$(deadline_from_hours "$remaining")
+      jset "$run_dir/run.json" deadline "$deadline"
+      ;;
+    crashed|running|pausing|stopping)   # dead processes (reboot/crash)
+      deadline=$(jget "$run_dir/run.json" deadline)
+      if (( $(date +%s) >= $(iso_epoch "$deadline") )); then
+        [[ -n "$hours" ]] || die "deadline has passed; grant a new budget with --hours N"
+        deadline=$(deadline_from_hours "$hours")
+        jset "$run_dir/run.json" deadline "$deadline"
+      fi
+      ;;
+  esac
+
+  if [[ -n "$note" ]]; then
+    printf '\n## %s (resume note)\n%s\n' "$(now_iso)" "$note" >> "$run_dir/directives.md"
+  fi
+  atomic_write "$run_dir/control" "run"
+  rm -f "$run_dir/exit"
+  jset "$run_dir/run.json" status running
+  jset "$run_dir/run.json" pause_requested_at "null" json
+  jset "$run_dir/run.json" resume_count 0 json   # owner intervention grants a fresh auto-resume budget
+  jset "$run_dir/run.json" rate_limit_auto_resume_at "null" json
+  jset "$run_dir/run.json" rate_limit_manual_resume_required false json
+  resume_agent "$run_dir" "$(resume_prompt "$run_dir" "owner resume" "$note")" || die "agent resume failed — if the transcript is corrupt, orb start --fresh is safe (work state lives in the ticket backend + the repo)"
+  start_sidecar "$run_dir"
+  orb_spin "registering run on dashboard" push_dashboard "$run_dir" active
+  orb_say "resumed $(basename "$run_dir") — new deadline $(jget "$run_dir/run.json" deadline)"
+}
+
+# ---------- stop / kill ----------
+
+cmd_stop() {
+  local project="${1:-}"
+  [[ -n "$project" ]] || die "usage: orb stop <project>"
+  local run_dir; run_dir=$(run_dir_for "$project")
+  [[ -n "$run_dir" ]] || die "no run found for $project"
+  local st; st=$(jget "$run_dir/run.json" status)
+  load_env
+  case "$st" in
+    stopped|completed) echo "already finished ($st)"; exit 0 ;;
+    paused|waiting)
+      local sp; sp=$(jget "$run_dir/run.json" sidecar_pid)
+      pid_alive "$sp" && kill "$sp" 2>/dev/null
+      jset "$run_dir/run.json" status stopped
+      push_dashboard "$run_dir" idle
+      orb_say "stopped (was paused)"; exit 0 ;;
+  esac
+  atomic_write "$run_dir/control" "stop"
+  jset "$run_dir/run.json" status stopping
+  jset "$run_dir/run.json" pause_requested_at "$(now_iso)"
+  orb_say "stop requested — the agent checkpoints and exits at its next boundary (≤20 min; sidecar escalates after 15)"
+}
+
+cmd_kill() {
+  local project="${1:-}"
+  [[ -n "$project" ]] || die "usage: orb kill <project>"
+  local run_dir; run_dir=$(run_dir_for "$project")
+  [[ -n "$run_dir" ]] || die "no run found for $project"
+  load_env
+  local cp sp
+  cp=$(run_pid "$run_dir")
+  sp=$(jget "$run_dir/run.json" sidecar_pid)
+  for pid in "$sp" "$cp"; do
+    pid_alive "$pid" || continue
+    kill "$pid" 2>/dev/null; sleep 2
+    pid_alive "$pid" && kill -9 "$pid" 2>/dev/null
+  done
+  jset "$run_dir/run.json" status stopped
+  push_dashboard "$run_dir" idle
+  orb_say "killed. NOTE: the current ticket may be left In Progress without a checkpoint comment."
+}
+
+# ---------- status / watch ----------
+
+cmd_status() {
+  local filter="${1:-}"
+  local found=false proj rd
+  while read -r proj rd; do
+    [[ -n "$filter" && "$proj" != "$filter" ]] && continue
+    found=true
+    local st cp sp dl ticket rl_type rl_reset rl_auto rl_manual provider
+    st=$(jget "$rd/run.json" status)
+    cp=$(run_pid "$rd")
+    provider=$(run_provider "$rd")
+    sp=$(jget "$rd/run.json" sidecar_pid)
+    dl=$(jget "$rd/run.json" deadline)
+    rl_type=$(jget "$rd/run.json" rate_limit_type)
+    rl_reset=$(jget "$rd/run.json" rate_limit_resets_at)
+    rl_auto=$(jget "$rd/run.json" rate_limit_auto_resume_at)
+    rl_manual=$(jget "$rd/run.json" rate_limit_manual_resume_required false)
+    ticket="$(jget "$rd/state.json" current_ticket_id -) $(jget "$rd/state.json" current_ticket_title "")"
+    local mins=$(( ($(iso_epoch "$dl") - $(date +%s)) / 60 ))
+    orb_say "$proj — $(basename "$rd")"
+    echo "  status:   $st ($provider $(orb_alive "$cp"), sidecar $(orb_alive "$sp"))"
+    echo "  ticket:   $ticket (done: $(jget "$rd/state.json" tickets_done 0))"
+    echo "  deadline: $dl ($mins min left, resumes: $(jget "$rd/run.json" resume_count 0))"
+    if [[ "$st" == "paused" && -n "$rl_type" ]] && \
+       { [[ "$rl_auto" =~ ^[0-9]+$ ]] || [[ "$rl_manual" =~ ^(True|true)$ ]]; }; then
+      if [[ "$rl_auto" =~ ^[0-9]+$ ]]; then
+        echo "  limit:    $rl_type; auto-resume at $(epoch_iso "$rl_auto")"
+      elif [[ "$rl_reset" =~ ^[0-9]+$ ]]; then
+        echo "  limit:    $rl_type; reset $(epoch_iso "$rl_reset"); manual 'orb resume $proj' required"
+      else
+        echo "  limit:    $rl_type; manual 'orb resume $proj' required"
+      fi
+    fi
+    if [[ "$st" =~ ^(running|pausing|stopping)$ ]] && ! pid_alive "$cp" && ! pid_alive "$sp"; then
+      echo "  ⚠ stale (processes dead) — 'orb resume $proj' recovers it"
+    elif [[ "$st" == "running" ]] && pid_alive "$cp" && ! pid_alive "$sp"; then
+      echo "  ⚠ sidecar dead — 'orb resume $proj' repairs it"
+    elif [[ "$st" == "waiting" ]]; then
+      echo "  ⏸ waiting on owner-reserved/external work (see issue comments) — 'orb resume $proj' when unblocked"
+    fi
+  done < <(live_runs)
+  $found || echo "no runs.${filter:+ (project: $filter)} Start one: orb start <project> --hours N"
+}
+
+cmd_watch() {
+  local project="${1:-}"
+  [[ -n "$project" ]] || die "usage: orb watch <project>"
+  local run_dir; run_dir=$(run_dir_for "$project")
+  [[ -n "$run_dir" && -f "$run_dir/session.log" ]] || die "no session log for $project"
+  if command -v jq >/dev/null; then
+    if [[ "$(run_provider "$run_dir")" == "codex" ]]; then
+      tail -f "$run_dir/session.log" | jq -Rrj --unbuffered '
+        fromjson? |
+        if .type == "item.completed" and .item.type == "agent_message" then .item.text + "\n"
+        elif .type == "item.started" and .item.type == "command_execution" then "  ⚙ " + .item.command + "\n"
+        elif .type == "turn.completed" then "\n=== turn completed ===\n"
+        elif .type == "turn.failed" then "\n=== turn failed: " + (.error.message // "unknown error") + " ===\n"
+        elif .type == "error" then "\n=== error: " + (.message // "unknown error") + " ===\n"
+        else empty end' 2>/dev/null
+    else
+      tail -f "$run_dir/session.log" | jq -Rrj --unbuffered '
+        fromjson? |
+        if .type == "assistant" then
+          (.message.content[]? | if .type == "text" then .text + "\n"
+            elif .type == "tool_use" then "  ⚙ " + .name + "\n" else empty end)
+        elif .type == "result" then "\n=== session ended (" + (.subtype // "?") + ") ===\n"
+        else empty end' 2>/dev/null
+    fi
+  else
+    tail -f "$run_dir/session.log"
+  fi
+}
+
+# ---------- new / clean ----------
+
+cmd_new() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "usage: orb new <name>"
+  local f="$ORB_ROOT/projects/$name.json"
+  [[ -f "$f" ]] && die "$f already exists"
+  local team; team=$(jget "$CONFIG" linear_team_key)
+  [[ -n "$team" ]] || die "linear_team_key is not set in config.json — run: orb init first"
+  read -r -p "Source repo path: " src
+  src="${src/#\~/$HOME}"
+  [[ -d "$src" ]] || die "not a directory: $src"
+  read -r -p "Linear project name (in team $team): " lp
+  [[ -n "$lp" ]] || die "Linear project name is required"
+  read -r -p "Notes for the agent (build/test commands, push policy) [none]: " notes
+  python3 - "$f" "$src" "$lp" "${notes:-}" <<'PY'
+import json, sys
+f, src, lp, notes = sys.argv[1:5]
+json.dump({"backend": "linear", "source_path": src, "linear_project": lp,
+           "default_model": None, "notes": notes or None},
+          open(f, 'w'), indent=2)
+PY
+  orb_say "created projects/$name.json — start with: orb start $name --hours N --directive \"...\""
+}
+
+cmd_clean() {
+  local cutoff; cutoff=$(( $(date +%s) - 14*86400 ))
+  local rd n=0
+  for rd in "$ORB_ROOT"/runs/*/*/; do
+    [[ -f "$rd/run.json" ]] || continue
+    local st; st=$(jget "$rd/run.json" status)
+    [[ "$st" =~ ^(stopped|completed|crashed)$ ]] || continue
+    local up; up=$(jget "$rd/run.json" updated_at)
+    (( $(iso_epoch "$up") < cutoff )) || continue
+    local cur="$(dirname "$rd")/current"
+    [[ -f "$cur" && "$(cat "$cur")" == "$(basename "$rd")" ]] && rm -f "$cur"
+    rm -rf "$rd"; n=$((n+1))
+  done
+  orb_say "removed $n old run dir(s)"
+}
+
+# ---------- doctor ----------
+
+DOCTOR_FAIL=0
+d_ok()   { printf '  %s✓%s %s\n' "$ORB_GREEN" "$ORB_OFF" "$*"; }
+d_bad()  { printf '  %s✗%s %s\n' "$ORB_RED" "$ORB_OFF" "$*"; DOCTOR_FAIL=1; }
+d_warn() { printf '  %s!%s %s\n' "$ORB_YEL" "$ORB_OFF" "$*"; }
+
+check_binaries() { # hard dependencies; sets DOCTOR_FAIL on misses
+  if command -v claude >/dev/null 2>&1; then
+    d_ok "claude ($(claude --version 2>/dev/null | head -1))"
+  else
+    d_bad "claude not found — install Claude Code: npm install -g @anthropic-ai/claude-code"
+  fi
+  local bin
+  for bin in python3 curl uuidgen git; do
+    if command -v "$bin" >/dev/null 2>&1; then d_ok "$bin"; else d_bad "$bin not found"; fi
+  done
+}
+
+cmd_doctor() {
+  orb_say "orb doctor"
+  echo "dependencies:"
+  check_binaries
+
+  echo "credentials:"
+  load_env
+  if [[ -z "${LINEAR_API_KEY:-}" ]]; then
+    d_bad "LINEAR_API_KEY not set — run: orb init"
+  else
+    local who
+    who=$("$ORB_ROOT/backends/linear.sh" query '{ viewer { name } organization { name } }' 2>/dev/null \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["viewer"]["name"] + " @ " + d["organization"]["name"])' 2>/dev/null)
+    if [[ -n "$who" ]]; then d_ok "Linear API key valid ($who)"; else d_bad "LINEAR_API_KEY set but the Linear API rejected it — run: orb init"; fi
+  fi
+  local team; team=$(jget "$CONFIG" linear_team_key)
+  if [[ -n "$team" ]]; then d_ok "linear_team_key: $team"; else d_bad "linear_team_key not set — run: orb init"; fi
+  if [[ -n "${ORB_DASHBOARD_API_KEY:-}" && -n "$(dashboard_url)" ]]; then
+    d_ok "dashboard configured ($(dashboard_url))"
+  else
+    d_warn "dashboard not configured (optional — see docs/dashboard-contract.md)"
+  fi
+
+  echo "filesystem:"
+  if mkdir -p "$ORB_ROOT/runs" 2>/dev/null && touch "$ORB_ROOT/runs/.wtest" 2>/dev/null; then
+    rm -f "$ORB_ROOT/runs/.wtest"
+    d_ok "runs/ writable"
+  else
+    d_bad "runs/ is not writable"
+  fi
+
+  if (( DOCTOR_FAIL )); then
+    orb_say "doctor found problems (see ✗ above)"
+  else
+    orb_say "all checks passed"
+  fi
+  exit "$DOCTOR_FAIL"
+}
+
+# ---------- init ----------
+
+cmd_init() {
+  orb_say "orb setup"
+  echo "dependencies:"
+  check_binaries
+  (( DOCTOR_FAIL )) && die "install the missing dependencies above, then re-run: orb init"
+
+  # Linear API key
+  load_env
+  if [[ -n "${LINEAR_API_KEY:-}" ]]; then
+    echo
+    echo "A LINEAR_API_KEY is already configured."
+    read -r -p "Replace it? [y/N]: " replace
+    [[ "$replace" =~ ^[Yy]$ ]] && LINEAR_API_KEY=""
+  fi
+  if [[ -z "${LINEAR_API_KEY:-}" ]]; then
+    echo
+    echo "Orb needs a Linear personal API key (create one at:"
+    echo "  https://linear.app/settings/account/security → Personal API keys)"
+    read -r -p "Linear API key: " key
+    [[ -n "$key" ]] || die "no key entered"
+    write_env_key LINEAR_API_KEY "$key"
+    export LINEAR_API_KEY="$key"
+    orb_say "saved to .env (chmod 600)"
+  fi
+
+  # verify the key
+  local whoami_json
+  whoami_json=$("$ORB_ROOT/backends/linear.sh" query '{ viewer { name } organization { name } teams(first: 50) { nodes { key name } } }' 2>&1) \
+    || die "Linear rejected that key: $whoami_json"
+  WHOAMI="$whoami_json" python3 - <<'PY'
+import json, os
+d = json.loads(os.environ["WHOAMI"])
+print(f"  authenticated as {d['viewer']['name']} (workspace: {d['organization']['name']})")
+print("  teams:")
+for t in d["teams"]["nodes"]:
+    print(f"    {t['key']:8s} {t['name']}")
+PY
+
+  # team key
+  local current_team; current_team=$(jget "$CONFIG" linear_team_key)
+  local prompt="Team key to use"
+  [[ -n "$current_team" ]] && prompt="Team key to use [$current_team]"
+  read -r -p "$prompt: " team
+  team="${team:-$current_team}"
+  [[ -n "$team" ]] || die "a team key is required (one of the keys listed above)"
+  echo "$whoami_json" | TEAM="$team" python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+keys = [t["key"] for t in d["teams"]["nodes"]]
+sys.exit(0 if os.environ["TEAM"] in keys else 1)' \
+    || die "team key '$team' is not in your workspace"
+  config_set linear_team_key "$team"
+  orb_say "team set to $team"
+
+  # first project
+  echo
+  read -r -p "Register a project now? [y/N]: " reg
+  if [[ "$reg" =~ ^[Yy]$ ]]; then
+    read -r -p "Project name (short, no spaces): " pname
+    [[ -n "$pname" ]] && cmd_new "$pname"
+  fi
+
+  echo
+  orb_say "setup complete. Next:"
+  echo "  orb new <name>                                  # register a project (if you haven't)"
+  echo "  orb start <name> --hours 2 --directive \"...\"    # launch a run"
+  echo "  orb help                                        # full command reference"
+}
+
+# ---------- help ----------
+
+cmd_help() {
+  local topic="${1:-}"
+  [[ -z "$topic" ]] && usage
+  case "$topic" in
+    start) cat <<'EOF'
+orb start <project> --hours N [flags] — launch an autonomous run
+
+  --hours N          wall-clock budget AND depth dial (required):
+                       <2   minimal viable, happy path
+                       2-8  working code + basic tests + one review pass
+                       8-20 full tests, review, iterate on findings
+                       20+  adversarial review, edge cases, docs, polish
+  --directive "..."  what to work on; without it the agent works the existing
+                     ticket queue by priority
+  --model m          claude models (opus, sonnet, haiku, ...) or configured
+                     Codex aliases; default from config.json
+  --yolo|--auto|--safe  permission mode (default auto). --yolo skips all
+                     permission checks — only for repos you can afford to lose.
+  --fresh            abandon a stale previous run and start over
+
+The agent works tickets from your Linear project: picks the highest-priority
+unassigned Todo/Backlog issue, claims it, does the work in the source repo,
+completes it with a comment, repeats until the deadline.
+EOF
+      ;;
+    pause) cat <<'EOF'
+orb pause <project> [--force]
+
+Graceful: the agent checkpoints and exits at its next boundary check (≤20 min;
+the sidecar escalates with SIGTERM after 15 min if it doesn't respond).
+--force kills the session now. Either way the remaining hours are frozen and
+'orb resume' continues the same session with full context.
+EOF
+      ;;
+    resume) cat <<'EOF'
+orb resume <project> [--note "..."] [--hours N]
+
+Continues a paused/waiting/crashed/stale run in the SAME Claude session —
+context survives. --note appends owner instructions the agent reads on wake.
+--hours N grants a new budget (required if the deadline already passed).
+Also repairs a dead sidecar without touching a healthy session.
+EOF
+      ;;
+    stop) echo "orb stop <project> — graceful finish: the agent checkpoints, comments on the current ticket, and exits at its next boundary. Terminal (use orb start for a new run)." ;;
+    kill) echo "orb kill <project> — immediate SIGKILL of agent + sidecar. May leave a ticket In Progress without a checkpoint comment." ;;
+    status) echo "orb status [project] — health, current ticket, time left, and a named fix for anything wrong (stale run, dead sidecar, rate limit...)." ;;
+    watch) echo "orb watch <project> — live session output (needs jq for pretty rendering; Ctrl-C detaches, the run continues)." ;;
+    new) echo "orb new <name> — register a project: source repo path + Linear project name + optional notes for the agent (build commands, push policy)." ;;
+    init) echo "orb init — first-time setup: checks dependencies, stores your Linear API key in .env, picks your team, optionally registers a first project." ;;
+    doctor) echo "orb doctor — pass/fail checks: required binaries, Linear key validity, team config, dashboard (optional), runs/ writability. Exits nonzero on failure." ;;
+    clean) echo "orb clean — delete run directories of finished runs (stopped/completed/crashed) older than 14 days." ;;
+    *) echo "no detailed help for '$topic'"; usage 1 ;;
+  esac
+}
+
+# ---------- dispatch ----------
+
+case "${1:-help}" in
+  start)  shift; cmd_start "$@" ;;
+  pause)  shift; cmd_pause "$@" ;;
+  resume) shift; cmd_resume "$@" ;;
+  stop)   shift; cmd_stop "$@" ;;
+  kill)   shift; cmd_kill "$@" ;;
+  status) shift; cmd_status "${1:-}" ;;
+  watch)  shift; cmd_watch "$@" ;;
+  new)    shift; cmd_new "$@" ;;
+  init)   cmd_init ;;
+  doctor) cmd_doctor ;;
+  clean)  cmd_clean ;;
+  help|--help|-h) shift 2>/dev/null || true; cmd_help "${1:-}" ;;
+  *) echo "unknown command: $1"; usage 1 ;;
+esac

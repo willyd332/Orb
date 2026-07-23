@@ -1,0 +1,8 @@
+runs/
+.env
+!.env.example
+.DS_Store
+*.tmp
+PLAN.md
+projects/*.json
+!projects/_example.json
