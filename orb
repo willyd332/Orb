@@ -640,7 +640,7 @@ cmd_init() {
     echo
     echo "Orb needs a Linear personal API key (create one at:"
     echo "  https://linear.app/settings/account/security → Personal API keys)"
-    read -r -p "Linear API key: " key
+    read -rs -p "Linear API key: " key; echo
     [[ -n "$key" ]] || die "no key entered"
     write_env_key LINEAR_API_KEY "$key"
     export LINEAR_API_KEY="$key"

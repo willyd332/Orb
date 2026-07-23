@@ -78,6 +78,8 @@ Assign yourself to any Linear issue and agents will never touch it — agent-wor
 - `--safe`: command allowlist from `config.json`
 - `--yolo`: skips ALL permission checks — **only for repos and machines you can afford to lose**
 
+Note on trust: the run agent inherits your `LINEAR_API_KEY` (it needs it to work tickets). Treat any run — especially `--yolo` — as having full access to that key and to the source repo.
+
 ## Dashboard (optional)
 
 Orb can push run status to a web endpoint every 5 minutes and poll it for remote pause/resume/directive commands — any ~50-line server satisfies the contract. See [docs/dashboard-contract.md](docs/dashboard-contract.md). Leave it unconfigured and orb works fully standalone.
